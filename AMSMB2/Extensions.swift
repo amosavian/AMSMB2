@@ -57,7 +57,9 @@ extension RawRepresentable where RawValue == UInt16 {
 extension POSIXError {
     static func throwIfError<Number: SignedInteger>(_ result: Number, description: String?) throws {
         guard result < 0 else { return }
-        let errno = Errno(rawValue: CInt(-result))
+        let positive = Int64(clamping: result).magnitude
+        let rawCode: CInt = positive <= UInt64(CInt.max) ? CInt(positive) : Errno.ioError.rawValue
+        let errno = Errno(rawValue: rawCode)
         let errorDesc = description.map { "Error code \(errno): \($0)" }
         throw POSIXError(errno, description: errorDesc)
     }
@@ -71,7 +73,7 @@ extension POSIXError {
 
 extension POSIXErrorCode {
     init(_ code: Errno) {
-        self = POSIXErrorCode(rawValue: code.rawValue) ?? .ECANCELED
+        self = POSIXErrorCode(rawValue: code.rawValue) ?? .EIO
     }
 }
 
