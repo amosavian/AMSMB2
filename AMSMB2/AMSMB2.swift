@@ -1009,6 +1009,9 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
                     // Read optimal read size, or less if less is remaining.
                     let remainingLength = range.upperBound - offset
                     let optimizedReadSize = file.optimizedReadSize
+                    guard optimizedReadSize > 0 else {
+                        throw POSIXError(.socketNotConnected, description: client.errorString)
+                    }
                     let length = remainingLength < optimizedReadSize ? Int(remainingLength) : optimizedReadSize
                     let data = try file.read(length: length)
                     if data.isEmpty {
@@ -1597,6 +1600,9 @@ extension SMB2Manager {
         let sourceKey: IOCtl.RequestResumeKey = try fileSource.fcntl(command: .srvRequestResumeKey)
         // TODO: Get chunk size from server
         let chunkSize = fileSource.optimizedWriteSize
+        guard chunkSize > 0 else {
+            throw POSIXError(.socketNotConnected, description: client.errorString)
+        }
         let chunkArray = stride(from: 0, to: UInt64(size), by: chunkSize).map {
             IOCtl.SrvCopyChunk(
                 sourceOffset: $0, targetOffset: $0,
@@ -1671,20 +1677,27 @@ extension SMB2Manager {
         let file = try SMB2FileHandle(forReadingAtPath: path, on: client)
         let filesize = try Int64(file.fstat().smb2_size)
         let length = range.upperBound - range.lowerBound
-        let size = min(length, filesize - range.lowerBound)
+        let size = min(length, max(0, filesize - range.lowerBound))
+        guard size > 0 else {
+            return
+        }
 
         try stream.withOpenStream {
             var shouldContinue = true
             var sent: Int64 = 0
             try file.seek(offset: range.lowerBound, from: .start)
-            while shouldContinue {
-                let prefCount = Int(min(Int64(file.optimizedReadSize), Int64(size - sent)))
-                guard prefCount > 0 else {
-                    break
+            while shouldContinue && sent < size {
+                let optimalReadSize = file.optimizedReadSize
+                guard optimalReadSize > 0 else {
+                    throw POSIXError(.socketNotConnected, description: client.errorString)
                 }
+                let prefCount = Int(min(Int64(optimalReadSize), size - sent))
 
                 let data = try file.read(length: prefCount)
                 if data.isEmpty {
+                    if !client.isActive {
+                        throw POSIXError(.connectionReset, description: client.errorString)
+                    }
                     break
                 }
                 let written = try stream.write(data)
@@ -1712,6 +1725,9 @@ extension SMB2Manager {
             file = try SMB2FileHandle(forCreatingIfNotExistsAtPath: toPath, on: client)
         }
         let chunkSize = chunkSize > 0 ? chunkSize : file.optimizedWriteSize
+        guard chunkSize > 0 else {
+            throw POSIXError(.socketNotConnected, description: client.errorString)
+        }
         var totalWritten: UInt64 = 0
 
         try stream.withOpenStream {
