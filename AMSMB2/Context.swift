@@ -17,7 +17,7 @@ import SystemPackage
 
 extension FileDescriptor {
     static var invalid: FileDescriptor { .init(rawValue: -1) }
-    var isValidSocket: Bool { rawValue > 0 }
+    var isValidSocket: Bool { rawValue >= 0 }
 }
 
 /// Provides synchronous operation on SMB2
@@ -240,9 +240,9 @@ extension SMB2Client {
     func service(revents: Int32) throws {
         let result = smb2_service(context, revents)
         if result < 0 {
-            smb2_destroy_context(context)
-            context = nil
-            try POSIXError.throwIfError(result, description: errorString)
+            let error = errorString
+            abandonConnection()
+            throw POSIXError(.connectionReset, description: error)
         }
     }
 }
@@ -384,6 +384,7 @@ extension SMB2Client {
     private class CBData {
         var result: Int32 = .init(NTStatus.success.rawValue)
         var isFinished: Bool = false
+        var errorDescription: String?
         var dataHandler: ((UnsafeMutableRawPointer?) -> Void)?
         var status: NTStatus {
             NTStatus(rawValue: result)
@@ -455,16 +456,38 @@ extension SMB2Client {
                 continue
             }
             
-            try service(revents: Int32(pfd.revents))
+            let result = smb2_service(context, Int32(pfd.revents))
+            if result < 0 {
+                let error = errorString
+                abandonConnection()
+                if cb.isFinished && cb.result < 0 {
+                    cb.errorDescription = cb.errorDescription ?? error
+                    return
+                }
+                throw POSIXError(.connectionReset, description: error)
+            }
         }
     }
 
     static let generic_handler: smb2_command_cb = { smb2, status, command_data, cbdata in
         do {
-            guard try smb2.unwrap().pointee.fd > 0 else { return }
+            let rawSMB2 = try smb2.unwrap()
+            let rawStatus = UInt32(bitPattern: status)
+            if rawSMB2.pointee.fd < 0,
+               rawStatus == UInt32(truncatingIfNeeded: SMB2_STATUS_SHUTDOWN)
+               || rawStatus == UInt32(truncatingIfNeeded: SMB2_STATUS_CANCELLED)
+            {
+                return
+            }
             let cbdata = try cbdata.unwrap().bindMemory(to: CBData.self, capacity: 1).pointee
             if NTStatus(rawValue: status) != .success {
                 cbdata.result = status
+                if let errPtr = smb2_get_error(rawSMB2) {
+                    let message = String(cString: errPtr)
+                    if !message.isEmpty {
+                        cbdata.errorDescription = message
+                    }
+                }
             }
             cbdata.dataHandler?(command_data)
             cbdata.isFinished = true
@@ -507,7 +530,7 @@ extension SMB2Client {
             try wait_for_reply(&cb)
             let cbResult = cb.result
             
-            try POSIXError.throwIfError(cbResult, description: errorString)
+            try POSIXError.throwIfError(cbResult, description: cb.errorDescription ?? errorString)
             if let error = dataHandlerError { throw error }
             return try (cbResult, resultData.unwrap())
         }
